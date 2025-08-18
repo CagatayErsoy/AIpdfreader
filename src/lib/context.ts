@@ -2,7 +2,7 @@ import { Pinecone } from "@pinecone-database/pinecone";
 import { convertToAscii } from "./utils";
 import { getEmbeddings } from "./embedings";
 
-export async function getMatctchesFromEmbedings(
+export async function getMatchesFromEmbeddings(
   embeddings: number[],
   fileKey: string
 ) {
@@ -27,8 +27,8 @@ export async function getMatctchesFromEmbedings(
 }
 export async function getContext(query: string, fileKey: string) {
   const queryEmbeddings = await getEmbeddings(query);
-  const matches = await getMatctchesFromEmbedings(queryEmbeddings, fileKey);
-  // console.log("matches:", matches);
+  const matches = await getMatchesFromEmbeddings(queryEmbeddings, fileKey);
+  console.log("matches:", matches);
   const qualifyingDocs = matches.filter(
     (match) => match.score && match.score > 0.2
   );

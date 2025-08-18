@@ -79,8 +79,8 @@ export const truncateStringByBytes = (str: string, bytes: number) => {
 async function prepareDocument(page: PDFPage) {
   const { metadata } = page;
   const splitter = new RecursiveCharacterTextSplitter({
-    chunkSize: 1000,
-    chunkOverlap: 100,
+    chunkSize: 200,
+    chunkOverlap: 50,
   });
 
   const pageContent = page.pageContent.replace(/\n/g, " ");
@@ -96,7 +96,7 @@ async function prepareDocument(page: PDFPage) {
 
   // Add short text summary in metadata for later context
   docs.forEach((doc) => {
-    doc.metadata.text = truncateStringByBytes(doc.pageContent, 500); // much better
+    doc.metadata.text = truncateStringByBytes(doc.pageContent, 200); // much better
   });
 
   return docs;

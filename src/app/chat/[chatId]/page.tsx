@@ -27,7 +27,7 @@ const ChatPage = async ({ params }: Props) => {
   }
   const currentChat = _chats.find((chat) => chat.id === parseInt(chatId));
   return (
-    <div className="flex h-screen overflow-hidden ">
+    <div className="h-screen overflow-hidden ">
       <div className="flex w-full h-screen overflow-hidden">
         {/* {chat sidebar} */}
         <div className=" flex-[2]  overflow-scroll">
@@ -38,7 +38,7 @@ const ChatPage = async ({ params }: Props) => {
           <PDFViewer pdf_url={currentChat?.pdfUrl || ""} />
         </div>
         {/* chat component */}
-        <div className="flex-[2] border-l-4 border-l-slate-200 overflow-scroll">
+        <div className="flex-[2] border-l-4 border-l-slate-200 ">
           <ChatComponent chatId={parseInt(chatId)} />
         </div>
       </div>
