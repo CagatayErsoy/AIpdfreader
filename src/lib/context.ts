@@ -28,7 +28,10 @@ export async function getMatchesFromEmbeddings(
 export async function getContext(query: string, fileKey: string) {
   const queryEmbeddings = await getEmbeddings(query);
   const matches = await getMatchesFromEmbeddings(queryEmbeddings, fileKey);
-  console.log("matches:", matches);
+  console.log(
+    "matches---------------------------------------------------------------:",
+    matches
+  );
   const qualifyingDocs = matches.filter(
     (match) => match.score && match.score > 0.2
   );
