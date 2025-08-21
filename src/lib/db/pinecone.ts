@@ -1,22 +1,27 @@
+// ============================================================================
+// Imports
+// ============================================================================
 import { Pinecone, PineconeRecord } from "@pinecone-database/pinecone";
 import { downloadFromS3 } from "../s3-server";
-import { PDFLoader } from "@langchain/community/document_loaders/fs/pdf";
-
 import md5 from "md5";
-// import {
-//   Document,
-//   RecursiveCharacterTextSplitter,
-// } from "@pinecone-database/doc-splitter";
 import { convertToAscii } from "../utils";
-
 import { getEmbeddings } from "../embedings";
 import { TokenTextSplitter } from "langchain/text_splitter";
 import { encoding_for_model } from "@dqbd/tiktoken";
 import { Document } from "@pinecone-database/doc-splitter";
 import type { PDFPage } from "@/app/types/pdftype";
 import { get_encoding } from "@dqbd/tiktoken";
+import { getDocument } from "pdfjs-dist";
+import fs from "fs";
+
+// ============================================================================
+// Pinecone client (singleton)
+// ============================================================================
 let pinecone: Pinecone | null = null;
 
+/**
+ * Get (or create) a shared Pinecone client instance.
+ */
 export const getPinecone = async () => {
   if (!pinecone) {
     pinecone = new Pinecone({
@@ -26,38 +31,41 @@ export const getPinecone = async () => {
   return pinecone;
 };
 
+// ============================================================================
+// Ingestion pipeline: S3 -> PDF -> chunks -> embeddings -> Pinecone
+// ============================================================================
+/**
+ * Download a PDF from S3 by fileKey, extract, chunk, embed, and upsert into Pinecone.
+ */
 export async function loadS3IntoPinecone(fileKey: string) {
-  //1.obtain the pdf-> downland and read from pdf
+  // 1) Download the file into local FS
   console.log("downloading s3 into file system ");
   const file_name = await downloadFromS3(fileKey);
   if (!file_name) {
     throw new Error("could not download from s3");
   }
 
-  const loader = new PDFLoader(file_name, {
-    parsedItemSeparator: "",
-  });
-  const pages = (await loader.load()) as PDFPage[];
+  // 2) Extract raw text lines per page via pdf.js
+  const pages = await extractWithPdfjs(file_name);
 
-  //2. split and segment the pdf
+  // 3) Convert pages into token-aware, overlap-friendly documents
   const documents = await prepareDocumentsTokenAware(pages);
-  //3.vectorise and embed individual docs
 
-  // already flat
+  // 4) Vectorize documents with your embedding model
+  //    (document array already flat)
   const vectors = await Promise.all(documents.map(embedDocument));
 
-  // console.log(" vectors: ", vectors);
-  //4.upload to pinecone
+  // 5) Upsert vectors to Pinecone, namespaced by the file key (ASCII-safe)
   const client = await getPinecone();
   const namespace = convertToAscii(fileKey);
   const pineconeIndex = client.index("aipdfreader").namespace(namespace);
 
   console.log("inserting vectors into pinecone (batched)");
-  // optional: quick log
   console.log("total vectors:", vectors.length);
 
   try {
-    await upsertInBatches(pineconeIndex, vectors, 100); // <= you can tune 50/100/200
+    // batch size can be tuned (50/100/200...)
+    await upsertInBatches(pineconeIndex, vectors, 100);
     console.log("done upserting");
   } catch (error) {
     console.log("upsert error", error);
@@ -66,6 +74,12 @@ export async function loadS3IntoPinecone(fileKey: string) {
   return documents;
 }
 
+// ============================================================================
+// Small utilities
+// ============================================================================
+/**
+ * Truncate a string by token count using cl100k_base.
+ */
 function truncateByTokens(s: string, max = 120) {
   const enc = get_encoding("cl100k_base");
   const ids = enc.encode(s);
@@ -74,45 +88,20 @@ function truncateByTokens(s: string, max = 120) {
   return out;
 }
 
-async function embedDocument(doc: Document) {
-  try {
-    const embedding = await getEmbeddings(doc.pageContent);
-
-    // stable id uses content + position info to avoid accidental collisions
-    const id = md5(
-      `${doc.pageContent}:${doc.metadata.pageStart}-${doc.metadata.pageEnd}:${doc.metadata.charStart}-${doc.metadata.charEnd}`
-    );
-
-    // optional: token count for debugging
-    const enc = get_encoding("cl100k_base");
-    const tokenCount = enc.encode(doc.pageContent).length;
-    enc.free();
-
-    return {
-      id,
-      values: embedding,
-      metadata: {
-        // short preview for UI
-        text: truncateByTokens(doc.pageContent, 120),
-        // location metadata (useful for highlighting later)
-        pageStart: doc.metadata.pageStart,
-        pageEnd: doc.metadata.pageEnd,
-        charStart: doc.metadata.charStart,
-        charEnd: doc.metadata.charEnd,
-        tokenCount,
-      },
-    } as unknown as PineconeRecord;
-  } catch (error) {
-    console.log("error embedding document", error);
-    throw error;
-  }
-}
-
+/**
+ * Truncate a string by byte length (UTF-8 aware).
+ */
 export const truncateStringByBytes = (str: string, bytes: number) => {
   const enc = new TextEncoder();
   return new TextDecoder("utf-8").decode(enc.encode(str).slice(0, bytes));
 };
-// convert all docs into pieces of paragpaphs for vector
+
+// ============================================================================
+// Text normalization + header/footer stripping + sentence/block splitting
+// ============================================================================
+/**
+ * Normalize per-page text: fix hyphenation, collapse whitespace/newlines, trim.
+ */
 function normalizePageText(raw: string) {
   return raw
     .replace(/\r/g, "\n")
@@ -123,7 +112,9 @@ function normalizePageText(raw: string) {
     .trim();
 }
 
-// remove repeated header/footer lines that pollute chunks
+/**
+ * Remove repeating headers/footers that appear on most pages (noise for RAG).
+ */
 function stripHeadersFooters(pages: string[]) {
   const first: Record<string, number> = {};
   const last: Record<string, number> = {};
@@ -147,7 +138,11 @@ function stripHeadersFooters(pages: string[]) {
   });
 }
 
-// Generic splitter: respects bullets, numbers, and line breaks (safe for all PDFs)
+/**
+ * Conservative splitter:
+ * - Respects bullets, numbered lists, and explicit newlines
+ * - Then splits into sentences for more natural chunk boundaries
+ */
 function sentenceSplit(text: string): string[] {
   // Step 1: split at bullets, numbers, or explicit newlines
   const blocks = text
@@ -165,6 +160,52 @@ function sentenceSplit(text: string): string[] {
   return sentences;
 }
 
+// ============================================================================
+// Embedding of a single Document into a PineconeRecord
+// ============================================================================
+/**
+ * Embed a chunk and produce a Pinecone-ready vector with useful metadata.
+ */
+async function embedDocument(doc: Document) {
+  try {
+    const embedding = await getEmbeddings(doc.pageContent);
+
+    // Stable id: content + positional metadata helps avoid collisions
+    const id = md5(
+      `${doc.pageContent}:${doc.metadata.pageStart}-${doc.metadata.pageEnd}:${doc.metadata.charStart}-${doc.metadata.charEnd}`
+    );
+
+    // Optional observability: token count of the chunk
+    const enc = get_encoding("cl100k_base");
+    const tokenCount = enc.encode(doc.pageContent).length;
+    enc.free();
+
+    return {
+      id,
+      values: embedding,
+      metadata: {
+        // short preview for UI
+        text: truncateByTokens(doc.pageContent, 120),
+        // positional metadata (handy for highlighting/snippets)
+        pageStart: doc.metadata.pageStart,
+        pageEnd: doc.metadata.pageEnd,
+        charStart: doc.metadata.charStart,
+        charEnd: doc.metadata.charEnd,
+        tokenCount,
+      },
+    } as unknown as PineconeRecord;
+  } catch (error) {
+    console.log("error embedding document", error);
+    throw error;
+  }
+}
+
+// ============================================================================
+// Chunking: token-aware preparation with overlap
+// ============================================================================
+/**
+ * Build token-aware blocks from pages, then add overlap for smoother retrieval.
+ */
 export async function prepareDocumentsTokenAware(pages: PDFPage[]) {
   // 1) clean each page
   const cleaned = pages.map((p) => normalizePageText(p.pageContent));
@@ -189,9 +230,11 @@ export async function prepareDocumentsTokenAware(pages: PDFPage[]) {
   let startIdx = 0;
   let searchFrom = 0;
 
+  // Helper: determine if adding the next sentence keeps us under token limit
   const fits = (cur: string, next: string) =>
     enc.encode(cur ? cur + " " + next : next).length <= maxTokens;
 
+  // Build coarse blocks of ~maxTokens
   for (const s of sentences) {
     if (!buf) {
       buf = s;
@@ -219,6 +262,7 @@ export async function prepareDocumentsTokenAware(pages: PDFPage[]) {
     chunkOverlap: 120,
   });
 
+  // Final documents with overlap and page mapping
   const docs: Document[] = [];
   for (const b of blocks) {
     const parts = await overlapper.splitText(b.text);
@@ -251,6 +295,13 @@ export async function prepareDocumentsTokenAware(pages: PDFPage[]) {
   enc.free(); // free tiktoken encoding
   return docs;
 }
+
+// ============================================================================
+// Pinecone upsert helper (batched)
+// ============================================================================
+/**
+ * Upsert vectors in batches for throughput and stability.
+ */
 async function upsertInBatches(
   index: ReturnType<Pinecone["index"]>,
   vectors: PineconeRecord[],
@@ -260,4 +311,75 @@ async function upsertInBatches(
     const batch = vectors.slice(i, i + batchSize);
     await index.upsert(batch);
   }
+}
+
+// ============================================================================
+// PDF extraction via pdf.js
+// ============================================================================
+/**
+ * Extract text per page with pdf.js:
+ * - Groups items into lines (y proximity with tolerance)
+ * - Sorts lines top→bottom, items left→right
+ * - Applies light cleanup of punctuation/whitespace
+ */
+async function extractWithPdfjs(filePath: string): Promise<PDFPage[]> {
+  const data = new Uint8Array(fs.readFileSync(filePath));
+  const pdf = await getDocument({ data }).promise;
+
+  const pages: PDFPage[] = [];
+  for (let p = 1; p <= pdf.numPages; p++) {
+    const page = await pdf.getPage(p);
+    const content = await page.getTextContent({});
+
+    // pdf.js items carry text (str) and transform matrix
+    const items = content.items as Array<{ str: string; transform: number[] }>;
+
+    // group into lines (merge items within small y tolerance)
+    const tol = 2;
+    const linesMap = new Map<number, { str: string; x: number; y: number }[]>();
+    for (const it of items) {
+      const str = it.str ?? "";
+      const tr = it.transform ?? [];
+      const x = Number(tr[4] ?? 0);
+      const y = Math.round(Number(tr[5] ?? 0));
+      let key = y;
+
+      // find an existing line within tolerance to merge into
+      for (const k of linesMap.keys())
+        if (Math.abs(k - y) <= tol) {
+          key = k;
+          break;
+        }
+
+      const arr = linesMap.get(key) || [];
+      arr.push({ str, x, y });
+      linesMap.set(key, arr);
+    }
+
+    // lines: sort top→bottom (y desc), then characters left→right (x asc)
+    const lines = [...linesMap.entries()]
+      .sort((a, b) => b[0] - a[0]) // top→bottom
+      .map(([, arr]) =>
+        arr
+          .sort((a, b) => a.x - b.x)
+          .map((i) => i.str)
+          .join("")
+      );
+
+    // produce clean page text
+    const text = lines
+      .join("\n")
+      .replace(/-\s*\n\s*/g, "") // de-hyphenate wrapped words
+      .replace(/,([A-Za-z0-9])/g, ", $1")
+      .replace(/([a-z])([A-Z])/g, "$1 $2")
+      .replace(/[ \t]+\n/g, "\n")
+      .replace(/\n{3,}/g, "\n\n")
+      .trim();
+
+    pages.push({
+      pageContent: text,
+      metadata: { loc: { pageNumber: p } },
+    } as PDFPage);
+  }
+  return pages;
 }
